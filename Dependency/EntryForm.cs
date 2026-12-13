@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Data;
@@ -10,6 +11,7 @@ using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using System.Xml.Linq;
@@ -145,6 +147,7 @@ namespace WinCore.Dependency
                     this.toolStripStatusLabel.Text = $"Loading: {filePath}";
                     this.toolStripProgressBar.Value = 5;
                 }));
+                Application.DoEvents();
 
                 var settings = this.settings.FromFormSettings(applicationDirectory);
                 var mainModule = dependencyFinder.Load(filePath, settings);
@@ -154,15 +157,24 @@ namespace WinCore.Dependency
                     this.toolStripStatusLabel.Text = $"Create tree nodes...";
                     this.toolStripProgressBar.Value = 50;
                 }));
+                Application.DoEvents();
 
-
-                var rootNode = makeTree(mainModule, new Stack<ModuleDependency>());
+                TreeNode<ModuleDependency> rootNode;
+                using (var autoEvent = new AutoResetEvent(true))
+                {
+                    var psudoNode = new TreeNode<ModuleDependency>(new ApiSetDependency(string.Empty));
+                    makeTree(psudoNode, autoEvent, mainModule);
+                    rootNode = psudoNode.Nodes.Cast<TreeNode<ModuleDependency>>().First();
+                    psudoNode.Nodes.Clear(); 
+                }
+                rootNode.Expand();  // exapand top level
 
                 this.Invoke(new Action(() =>
                 {
                     this.toolStripStatusLabel.Text = $"Displaying tree...";
                     this.toolStripProgressBar.Value = 75;
                 }));
+                Application.DoEvents();
 
                 this.Invoke(new Action(() =>
                 {
@@ -181,8 +193,10 @@ namespace WinCore.Dependency
 
             return;
 
-            TreeNode<ModuleDependency> makeTree(ModuleDependency module, Stack<ModuleDependency> stackSet)
+            TreeNode<ModuleDependency> makeTree(TreeNode<ModuleDependency> parentNode, AutoResetEvent parentLock, ModuleDependency module)
             {
+                //System.Diagnostics.Trace.WriteLine($"Create node: {module.Path}");
+
                 string text;
                 if (module is ApiSetDependency apiModule)
                 {
@@ -281,47 +295,61 @@ namespace WinCore.Dependency
                 var node = new TreeNode<ModuleDependency>(module)
                 {
                     Text = text,
-                    ToolTipText = module.Path,
+                    ToolTipText = module.Path ?? "not found",
                     ImageIndex = (int)index,
                     SelectedImageIndex = (int)index,
                 };
+                parentNode.Add(node, parentLock);
 
                 if(new[] { ModuleTypeIndex.Unknow, ModuleTypeIndex.BadAnyCPU, ModuleTypeIndex.BadX64, ModuleTypeIndex.BadX86, }.Contains(index))
                 {
                     node.ForeColor = Color.Red;
                 }
 
-                stackSet.Push(module);
-                if (module.Children != null)
+                if (module.Children?.Length > 0)
                 {
-                    var virtualModules = new List<ApiSetDependency>();
+                    var virtualModules = new ConcurrentBag<ApiSetDependency>();
 
-                    foreach (var child in module.Children)
+                    using(var autoEvent = new AutoResetEvent(true))
                     {
-                        if (stackSet.Contains(child)) continue;
+                        Parallel.ForEach(module.Children, child => {
+                            do
+                            {
+                                bool isLoop = false;
+                                for(var checkNode = node; checkNode != null; checkNode = checkNode.Parent as TreeNode<ModuleDependency>)
+                                {
+                                    isLoop = checkNode.Data == child;
+                                    if (isLoop) break;
+                                }
+                                if(isLoop) break;
 
-                        if(child is ApiSetDependency virtualDependency)
-                        {
-                            virtualModules.Add(virtualDependency);
-                            continue;
-                        }
+                                if (child is ApiSetDependency virtualDependency)
+                                {
+                                    virtualModules.Add(virtualDependency);
+                                    break;
+                                }
 
-                        var childNode = makeTree(child, stackSet);
+                                makeTree(node, autoEvent, child);
+                            } while (false);
+                        });
+                    }
 
-                        if (node.IsExpanded)
-                        {
-
-                        }
-                        else if(child is NullDependency)
+                    foreach (var childNode in node.Nodes.Cast<TreeNode<ModuleDependency>>())
+                    {
+                        if (childNode.Data is NullDependency)
                         {
                             node.Expand();
+                            break;
                         }
                         else if (childNode.IsExpanded)
                         {
                             node.Expand();
+                            break;
                         }
-
-                        node.Nodes.Add(childNode);
+                        else
+                        {
+                            ;
+                        }
                     }
 
                     if (virtualModules.Count > 3)
@@ -346,7 +374,6 @@ namespace WinCore.Dependency
                         }
                     }
                 }
-                _ = stackSet.Pop();
 
                 return node;
             }

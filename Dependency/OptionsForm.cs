@@ -69,6 +69,27 @@ namespace WinCore.Dependency
                 ));
             #endregion
 
+            this.dataGridViewApiSet.DataSource = new BindingList<PathItem>(new List<PathItem>());
+            this.dataGridViewApiSet.Columns[0].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
+            this.dataGridViewApiSet.CellFormatting += (sender, e) =>
+            {
+                if (sender is DataGridView dataGridView)
+                {
+                    if (dataGridView.Rows[e.RowIndex].IsNewRow && string.Equals(dataGridView.Columns[e.ColumnIndex].DataPropertyName, nameof(PathItem.Path)))
+                    {
+                        e.Value = $"Input API Set file name...";
+                    }
+                    else
+                    {
+                    }
+                }
+                else
+                {
+                    ;
+                }
+            };
+
+
             this.dataGridViewPaths.DataSource = new BindingList<PathItem>(new List<PathItem>());
             this.dataGridViewPaths.Columns[0].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
 
@@ -294,6 +315,7 @@ namespace WinCore.Dependency
                     EnablePaths = this.checkBoxEnablePaths.Checked,
                     Paths = (from item in (this.dataGridViewPaths.DataSource as BindingList<PathItem>) select item.Path).ToArray(),
                     Architecture = string.Equals(this.comboBoxSaveProcessArchitecture.SelectedItem as string, "x86", StringComparison.OrdinalIgnoreCase) ? ProcessorArchitecture.X86 : ProcessorArchitecture.Amd64,
+                    ApiSetArray = (from item in (this.dataGridViewProbePaths.DataSource as BindingList<PathItem>) select item.Path).ToArray(),
                 };                
             }
 
@@ -309,6 +331,7 @@ namespace WinCore.Dependency
                     this.dataGridViewProbePaths.DataSource = new BindingList<PathItem>(value.ProbePaths.Select(p => new PathItem() { Path = p }).ToList());
                     this.checkBoxEnablePaths.Checked = value.EnablePaths;
                     this.dataGridViewPaths.DataSource = new BindingList<PathItem>(value.Paths.Select(p => new PathItem() { Path = p }).ToList());
+                    this.dataGridViewApiSet.DataSource = new BindingList<PathItem>(value.ApiSetArray.Select(p => new PathItem() { Path = p }).ToList());
                     this.comboBoxSaveProcessArchitecture.SelectedItem = value.Architecture == ProcessorArchitecture.X86 ? "x86" : "x64";
 
                     this.hashText = value.HashText;

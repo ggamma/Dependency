@@ -56,6 +56,7 @@
             // 
             // menuStrip
             // 
+            this.menuStrip.GripMargin = new System.Windows.Forms.Padding(2, 2, 0, 2);
             this.menuStrip.ImageScalingSize = new System.Drawing.Size(24, 24);
             this.menuStrip.Items.AddRange(new System.Windows.Forms.ToolStripItem[] {
             this.fileToolStripMenuItem,
@@ -208,6 +209,7 @@
             this.treeViewModule.Location = new System.Drawing.Point(3, 3);
             this.treeViewModule.Name = "treeViewModule";
             this.treeViewModule.SelectedImageIndex = 0;
+            this.treeViewModule.ShowNodeToolTips = true;
             this.treeViewModule.Size = new System.Drawing.Size(1382, 770);
             this.treeViewModule.TabIndex = 0;
             this.treeViewModule.AfterSelect += new System.Windows.Forms.TreeViewEventHandler(this.treeViewModule_AfterSelect);
