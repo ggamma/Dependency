@@ -290,27 +290,30 @@ namespace WinCore.Dependency
 
             if(headerReader.PEHeaders.PEHeader.ImportTableDirectory.RelativeVirtualAddress == 0) yield break;
 
-            headerReader.PEHeaders.SectionHeaders.First();
+            //headerReader.PEHeaders.SectionHeaders.First();
 
             PEMemoryBlock entireImage = headerReader.GetEntireImage();
             BlobReader reader = entireImage.GetReader();
 
-            // Convert the RVA to a physical file offset
-            int fileOffset = RvaToFileOffset(headerReader.PEHeaders, headerReader.PEHeaders.PEHeader.ImportTableDirectory.RelativeVirtualAddress);
-            reader.Offset = fileOffset;
+
+            PEMemoryBlock importSection = headerReader.GetSectionData(headerReader.PEHeaders.PEHeader.ImportTableDirectory.RelativeVirtualAddress);
+            BlobReader importTableReader = importSection.GetReader();
 
             HashSet<string> uniqueModule = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            while (true)
+            // Each IMAGE_IMPORT_DESCRIPTOR is 20 bytes (five 32-bit integers)
+            while (importTableReader.RemainingBytes >= 20)
             {
-                // Read the 20-byte IMAGE_IMPORT_DESCRIPTOR struct
-                uint originalFirstThunk = reader.ReadUInt32();
-                uint timeDateStamp = reader.ReadUInt32();
-                uint forwarderChain = reader.ReadUInt32();
-                uint nameRva = reader.ReadUInt32();
-                uint firstThunk = reader.ReadUInt32();
+                int originalFirstThunk = importTableReader.ReadInt32(); // RVA to Import Lookup Table (ILT)
+                int timeDateStamp = importTableReader.ReadInt32();
+                int forwarderChain = importTableReader.ReadInt32();
+                int nameRva = importTableReader.ReadInt32();            // RVA to ASCII DLL name
+                int firstThunk = importTableReader.ReadInt32();         // RVA to Import Address Table (IAT)
 
-                // End of array marker
-                if (originalFirstThunk == 0 && firstThunk == 0) break;
+                // A null-filled entry marks the end of the Import Directory Table
+                if (originalFirstThunk == 0 && nameRva == 0 && firstThunk == 0)
+                {
+                    break;
+                }
 
                 // Read the string using a helper that clones the reader state
                 string dllName = ReadAsciiStringAtRva(entireImage, headerReader.PEHeaders, nameRva);
@@ -323,7 +326,6 @@ namespace WinCore.Dependency
                 yield return dllName;
 
                 uniqueModule.Add(dllName);
-                //System.Diagnostics.Trace.WriteLine($"DLL: {dllName} (INT RVA: 0x{originalFirstThunk:X})");
             }
 
             yield break;
@@ -340,7 +342,7 @@ namespace WinCore.Dependency
                 return rva;
             }
 
-            string ReadAsciiStringAtRva(PEMemoryBlock image, PEHeaders headers, uint rva)
+            string ReadAsciiStringAtRva(PEMemoryBlock image, PEHeaders headers, int rva)
             {
                 int offset = RvaToFileOffset(headers, (int)rva);
 

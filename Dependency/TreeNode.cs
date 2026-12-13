@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace WinCore.Dependency
@@ -20,6 +21,13 @@ namespace WinCore.Dependency
             : base()
         {
             this.Data = data;
+        }
+
+        public void Add(TreeNode<T> child, AutoResetEvent handle)
+        {
+            handle.WaitOne();
+            this.Nodes.Add(child);
+            _ = handle.Set();
         }
 
         /// <summary>

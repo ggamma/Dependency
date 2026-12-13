@@ -36,6 +36,8 @@ namespace WinCore.Dependency
                     if (isImplemented)
                     {
                         DependencyFinder.apiSet.Add(contract);
+
+                        System.Diagnostics.Debug.WriteLine(contract);
                     }
                 }
             }
@@ -113,6 +115,13 @@ namespace WinCore.Dependency
                 if(settings == null)
                 {
                     break;
+                }
+
+                foreach(var apiSetName in settings.ApiSetConstracts ?? Array.Empty<string>())
+                {
+                    if (string.IsNullOrWhiteSpace(apiSetName)) continue;
+                    if (System.IO.Path.GetInvalidFileNameChars().Intersect(apiSetName).Any()) continue;
+                    this.predefinedApiSets.Add(apiSetName);
                 }
 
                 using (var stream = new FileStream(modulePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
@@ -289,7 +298,7 @@ namespace WinCore.Dependency
 
                     var results = taskList.WaitAll((index, result) =>
                     {
-                        System.Diagnostics.Trace.WriteLine($"Loaded reference: {result.Path}");
+                        System.Diagnostics.Trace.WriteLine($"Loaded reference[{index}]: {result.Path}");
                     });
 
                     module.Children = results;
@@ -314,7 +323,7 @@ namespace WinCore.Dependency
         {
             ModuleDependency module = null;
 
-            if (DependencyFinder.IsApiSetImplemented(moduleName))
+            if (this.predefinedApiSets.Contains(moduleName) || DependencyFinder.IsApiSetImplemented(moduleName))
             {
                 module = new ApiSetDependency(moduleName);
             }
@@ -330,5 +339,6 @@ namespace WinCore.Dependency
             new System.Collections.Concurrent.ConcurrentDictionary<string, ModuleDependency>(StringComparer.OrdinalIgnoreCase);
         private System.Collections.Concurrent.ConcurrentDictionary<AssemblyStrongName, ModuleDependency> loadedAssemblies =
             new System.Collections.Concurrent.ConcurrentDictionary<AssemblyStrongName, ModuleDependency>(AssemblyStrongName.IgnoreArchitecture);
+        private HashSet<string> predefinedApiSets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     }
 }

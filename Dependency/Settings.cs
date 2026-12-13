@@ -26,6 +26,8 @@ namespace WinCore.Dependency
         {
         }
 
+        public string[] ApiSetConstracts { get; set; }
+
         /// <summary>
         /// application path
         /// </summary>
