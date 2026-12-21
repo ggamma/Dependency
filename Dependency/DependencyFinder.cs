@@ -92,7 +92,7 @@ namespace WinCore.Dependency
         /// <param name="modulePath">The absolute path to the module file.</param>
         /// <param name="settings">The settings to use when loading the module.</param>
         /// <returns>The loaded ModuleDependency instance, or null if loading fails.</returns>
-        public ModuleDependency Load(string modulePath, Settings settings)
+        public ModuleDependency Load(string modulePath, Settings settings, out ModuleDependency[] moduleArray)
         {
             ModuleDependency module = null;
             do
@@ -172,19 +172,19 @@ namespace WinCore.Dependency
                     // Load the assembly references
                     foreach (var reference in module.References)
                     {
-                        taskList.Add(Task.Run(() => this.ProbeManaged(reference, processorArchitecture, settings, Settings.ProbeManaged)));
+                        taskList.Add(Task.Run(() => this.ProbeManaged(module, reference, processorArchitecture, settings, Settings.ProbeManaged)));
                     }
 
                     // load importr table
                     foreach (var reference in module.ImportNameTable)
                     {
-                        taskList.Add(Task.Run(() => this.ProbeNative(reference, processorArchitecture, settings, Settings.ProbeNative)));
+                        taskList.Add(Task.Run(() => this.ProbeNative(module, reference, processorArchitecture, settings, Settings.ProbeNative)));
                     }
 
                     // load dllImports
                     foreach (var dllImport in module.DllImportModules)
                     {
-                        taskList.Add(Task.Run(() => this.ProbeNative(dllImport, processorArchitecture, settings, Settings.ProbeNative)));
+                        taskList.Add(Task.Run(() => this.ProbeNative(module, dllImport, processorArchitecture, settings, Settings.ProbeNative)));
                     }
 
                     var results = taskList.WaitAll((index, result) =>
@@ -194,14 +194,19 @@ namespace WinCore.Dependency
 
                     module.Children = results;
                 }
-
-
             } while (false);
 
+            moduleArray = this.loadedModules.Values.ToArray();
             return module;
         }
 
-        private ModuleDependency Load<T>(T moduleKey, string moduleName, ProcessorArchitecture processorArchitecture, Settings settings, Func<Settings, ProcessorArchitecture, T, IEnumerable<string>> enumeratePath)
+        private ModuleDependency Load<T>(
+            T moduleKey, 
+            string moduleName, 
+            ProcessorArchitecture processorArchitecture, 
+            Settings settings,
+            ModuleDependency parent,
+            Func<Settings, ProcessorArchitecture, ModuleDependency, T, IEnumerable<string>> enumeratePath)
         {
             ModuleDependency module = null;
 
@@ -228,7 +233,7 @@ namespace WinCore.Dependency
                         }
                         else
                         {
-                            string path = settings.Probe<T>(processorArchitecture, moduleKey, enumeratePath);
+                            string path = settings.Probe<T>(processorArchitecture, moduleKey, parent, enumeratePath);
 
                             if(path != null)
                             {
@@ -267,13 +272,13 @@ namespace WinCore.Dependency
                     // Load the assembly references
                     foreach (var reference in module.References)
                     {
-                        taskList.Add(Task.Run(() => this.ProbeManaged(reference, processorArchitecture, settings, Settings.ProbeManaged)));
+                        taskList.Add(Task.Run(() => this.ProbeManaged(module, reference, processorArchitecture, settings, Settings.ProbeManaged)));
                     }
 
-                    // load importr table
+                    // load import table
                     foreach (var reference in module.ImportNameTable)
                     {
-                        taskList.Add(Task.Run(() => this.ProbeNative(reference, processorArchitecture, settings, Settings.ProbeNative)));
+                        taskList.Add(Task.Run(() => this.ProbeNative(module, reference, processorArchitecture, settings, Settings.ProbeNative)));
                     }
 
                     // load dllImports
@@ -292,7 +297,7 @@ namespace WinCore.Dependency
                         }
                         else
                         {
-                            taskList.Add(Task.Run(() => this.ProbeNative(dllImport, processorArchitecture, settings, Settings.ProbeNative)));
+                            taskList.Add(Task.Run(() => this.ProbeNative(module, dllImport, processorArchitecture, settings, Settings.ProbeNative)));
                         }
                     }
 
@@ -308,18 +313,48 @@ namespace WinCore.Dependency
             return module;
         }
 
-        private ModuleDependency ProbeManaged(AssemblyStrongName strongName, ProcessorArchitecture processorArchitecture, Settings settings, Func<Settings, ProcessorArchitecture, AssemblyStrongName, IEnumerable<string>> enumeratePath)
+        private ModuleDependency ProbeManaged(ModuleDependency parent, AssemblyStrongName strongName, ProcessorArchitecture processorArchitecture, Settings settings, Func<Settings, ProcessorArchitecture, ModuleDependency, AssemblyStrongName, IEnumerable<string>> enumeratePath)
         {
-            var module = this.Load(strongName, strongName.Name, processorArchitecture, settings, enumeratePath);
+            var module = this.Load(strongName, strongName.Name, processorArchitecture, settings, parent, enumeratePath);
             if (module != null && 
                 AssemblyStrongName.IgnoreArchitecture.Equals(strongName, module.StrongName) == false)
             {
-                module = new NullDependency(strongName.Name, strongName) { BadModule = module, };
+                if(module.IsNetCoreAssembly() == false && isCompitable(module.StrongName, strongName) == false)
+                {
+                    module = new NullDependency(strongName.Name, strongName) { BadModule = module, };
+                }
             }
-            return module ?? new NullDependency(strongName.Name, strongName);
+
+            module = module ?? new NullDependency(strongName.Name, strongName);
+
+            module.Owners.Add(parent);
+            //parent.IsExpand = (module is NullDependency);
+
+            return module;
+            
+            bool isCompitable(AssemblyStrongName alternate, AssemblyStrongName target)
+            {
+                bool compitable = false;
+
+                do
+                {
+                    if (target.PublicKeyToken != null && string.Equals(alternate.PublicKeyToken, target.PublicKeyToken, StringComparison.OrdinalIgnoreCase) == false)
+                    {
+                        break;
+                    }
+
+                    if(alternate.Version < target.Version)
+                    {
+                        break;
+                    }
+
+                    compitable = true;
+                } while (false);
+                return compitable;
+            }
         }
 
-        private ModuleDependency ProbeNative(string moduleName, ProcessorArchitecture processorArchitecture, Settings settings, Func<Settings, ProcessorArchitecture, string, IEnumerable<string>> enumeratePath)
+        private ModuleDependency ProbeNative(ModuleDependency parent, string moduleName, ProcessorArchitecture processorArchitecture, Settings settings, Func<Settings, ProcessorArchitecture, ModuleDependency, string, IEnumerable<string>> enumeratePath)
         {
             ModuleDependency module = null;
 
@@ -329,16 +364,21 @@ namespace WinCore.Dependency
             }
             else
             {
-                module = this.Load(moduleName, moduleName, processorArchitecture, settings, enumeratePath);
+                module = this.Load(moduleName, moduleName, processorArchitecture, settings, null, enumeratePath);
             }
 
-            return module ?? new NullDependency(moduleName);
+            module = module ?? new NullDependency(moduleName);
+
+            module.Owners.Add(parent);
+            //parent.IsExpand = (module is NullDependency);
+
+            return module;
         }
 
         private System.Collections.Concurrent.ConcurrentDictionary<string, ModuleDependency> loadedModules =
             new System.Collections.Concurrent.ConcurrentDictionary<string, ModuleDependency>(StringComparer.OrdinalIgnoreCase);
         private System.Collections.Concurrent.ConcurrentDictionary<AssemblyStrongName, ModuleDependency> loadedAssemblies =
             new System.Collections.Concurrent.ConcurrentDictionary<AssemblyStrongName, ModuleDependency>(AssemblyStrongName.IgnoreArchitecture);
-        private HashSet<string> predefinedApiSets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private List<string> predefinedApiSets = new List<string>();
     }
 }

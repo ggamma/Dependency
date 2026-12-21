@@ -24,6 +24,46 @@ namespace WinCore.Dependency
         /// </summary>
         public Settings()
         {
+            this.NetCorePathsX64 = getNetCoreFolders(System.IO.Path.Combine(SearchFolder.ProgramFilesX64, @"dotnet\shared")).ToArray();
+            this.NetCorePathsX86 = getNetCoreFolders(System.IO.Path.Combine(SearchFolder.ProgramFilesX86, @"dotnet\shared")).ToArray();
+
+            return;
+
+            IEnumerable<string> getNetCoreFolders(string folder)
+            {
+                var folders = new Dictionary<Version, List<string>>();
+                if (System.IO.Directory.Exists(folder))
+                {
+                    foreach (var children in Directory.GetDirectories(folder))
+                    {
+                        foreach (var child in Directory.GetDirectories(children))
+                        {
+                            var folderName = System.IO.Path.GetFileName(child);
+                            if(Version.TryParse(folderName, out var version))
+                            {
+                                if(folders.TryGetValue(version, out var list) == false)
+                                {
+                                    list = new List<string>();
+                                    folders.Add(version, list);
+                                }
+
+                                list.Add(child);
+                            }
+                        }
+                    }
+                }
+
+                foreach(var version in from key in folders.Keys orderby key select key)
+                {
+                    if(folders.TryGetValue(version, out var list))
+                    {
+                        foreach(var child in list)
+                        {
+                            yield return child;
+                        }
+                    }
+                }
+            }
         }
 
         public string[] ApiSetConstracts { get; set; }
@@ -49,6 +89,16 @@ namespace WinCore.Dependency
         public string[] ProbePaths { get; set; } = Array.Empty<string>();
 
         /// <summary>
+        /// paths to probe .NetCore x86 manged dlls
+        /// </summary>
+        public string[] NetCorePathsX86 { get; set;} = Array.Empty<string>();
+        
+        /// <summary>
+        /// paths to probe .NetCore x64 manged dlls
+        /// </summary>
+        public string[] NetCorePathsX64 { get; set; } = Array.Empty<string>();
+
+        /// <summary>
         /// priority child dlls processor architecture for an AnyCPU host dll
         /// </summary>
         public ProcessorArchitecture SlaveArchitecture { get; set; } = ProcessorArchitecture.X86;
@@ -68,13 +118,14 @@ namespace WinCore.Dependency
         public string Probe<T>(
             ProcessorArchitecture architecture, 
             T key, 
-            Func<Settings, ProcessorArchitecture, T, IEnumerable<string>> enumeratePath)
+            ModuleDependency parent,
+            Func<Settings, ProcessorArchitecture, ModuleDependency, T, IEnumerable<string>> enumeratePath)
         {
             string priortyPath = null;
 
             if (enumeratePath != null)
             {
-                foreach(var path in enumeratePath(this, architecture, key))
+                foreach(var path in enumeratePath(this, architecture, parent, key))
                 {
                     if(string.IsNullOrWhiteSpace(path))
                     {
@@ -101,8 +152,10 @@ namespace WinCore.Dependency
         /// <param name="architecture">process architecture</param>
         /// <param name="fileName">dll file name</param>
         /// <returns>probe path sorting by probing priority</returns>
-        public static IEnumerable<string> ProbeNative(Settings settings, ProcessorArchitecture architecture, string fileName)
+        public static IEnumerable<string> ProbeNative(Settings settings, ProcessorArchitecture architecture, ModuleDependency parent, string fileName)
         {
+            _ = parent;
+
             if (settings == null)
             {
                 yield break;
@@ -320,8 +373,14 @@ namespace WinCore.Dependency
     #region managed module search order
     partial class Settings
     {
-        public static IEnumerable<string> ProbeManaged(Settings settings, ProcessorArchitecture architecture, AssemblyStrongName strongName)
+        public static IEnumerable<string> ProbeManaged(Settings settings, ProcessorArchitecture architecture, ModuleDependency parent, AssemblyStrongName strongName)
         {
+            if(parent == null)
+            {
+                System.Diagnostics.Debug.Assert(false, "parent module must not null.");
+                yield break;
+            }
+
             if(settings == null)
             {
                 yield break;
@@ -332,22 +391,55 @@ namespace WinCore.Dependency
                 yield break;
             }
 
+            Version version;
+            if (parent.IsNetCoreAssembly())
+            {
+                if (Version.TryParse(parent.NetRunTime.Split(',').Last(), out version) == false)
+                {
+                    version = new Version(0, 0, 0, 1);
+                }
+            }
+            else
+            {
+                version = new Version(0, 0, 0, 1);
+            }
+
             var fileNameArray = new string[] { $"{strongName.Name}.dll", $"{strongName.Name}.exe", };
             switch (architecture)
             {
                 case ProcessorArchitecture.Amd64:
-                    // GAC
-                    if(string.IsNullOrWhiteSpace(strongName.PublicKeyToken) == false)
+                    if (parent.NetRunTime?.StartsWith(".NetFramework", StringComparison.OrdinalIgnoreCase) != false)
+                    {
+                        // GAC
+                        if (string.IsNullOrWhiteSpace(strongName.PublicKeyToken) == false)
+                        {
+                            foreach (var fileName in fileNameArray)
+                            {
+                                yield return System.IO.Path.Combine(Settings.GACPathx64, strongName.Name, strongName.GacFolderName, fileName);
+                            }
+
+                            foreach (var fileName in fileNameArray)
+                            {
+                                yield return System.IO.Path.Combine(Settings.GACPathAnyCPU, strongName.Name, strongName.GacFolderName, fileName);
+                            }
+                        }
+                    }
+                    else if (parent.IsNetCoreAssembly())
                     {
                         foreach(var fileName in fileNameArray)
                         {
-                            yield return System.IO.Path.Combine(Settings.GACPathx64, strongName.Name, strongName.GacFolderName, fileName);
+                            foreach(var foler in settings.NetCorePathsX64)
+                            {
+                                if(getNetCoreVersion(foler) >= version)
+                                {
+                                    yield return System.IO.Path.Combine(foler, fileName);
+                                }
+                            }
                         }
+                    }
+                    else
+                    {
 
-                        foreach(var fileName in fileNameArray)
-                        {
-                            yield return System.IO.Path.Combine(Settings.GACPathAnyCPU, strongName.Name, strongName.GacFolderName, fileName);
-                        }
                     }
 
                     // application directory
@@ -404,30 +496,69 @@ namespace WinCore.Dependency
                     }
 
                     // detect bad dlls
-                    if (string.IsNullOrWhiteSpace(strongName.PublicKeyToken) == false)
+                    if (parent.NetRunTime?.StartsWith(".NetFramework", StringComparison.OrdinalIgnoreCase) != false)
+                    {
+                        if (string.IsNullOrWhiteSpace(strongName.PublicKeyToken) == false)
+                        {
+                            foreach (var fileName in fileNameArray)
+                            {
+                                yield return System.IO.Path.Combine(Settings.GACPathx86, strongName.Name, strongName.GacFolderName, fileName);
+                            }
+                        }
+                    }
+                    else if (parent.IsNetCoreAssembly())
                     {
                         foreach (var fileName in fileNameArray)
                         {
-                            yield return System.IO.Path.Combine(Settings.GACPathx86, strongName.Name, strongName.GacFolderName, fileName);
+                            foreach (var foler in settings.NetCorePathsX86)
+                            {
+                                if (getNetCoreVersion(foler) >= version)
+                                {
+                                    yield return System.IO.Path.Combine(foler, fileName);
+                                }
+                            }
                         }
                     }
+                    else
+                    {
 
+                    }
                     break;
 
                 case ProcessorArchitecture.X86:
-                    // GAC
-                    if (string.IsNullOrWhiteSpace(strongName.PublicKeyToken) == false)
+                    if (parent.NetRunTime?.StartsWith(".NetFramework", StringComparison.OrdinalIgnoreCase) != false)
+                    {
+                        // GAC
+                        if (string.IsNullOrWhiteSpace(strongName.PublicKeyToken) == false)
+                        {
+                            foreach (var fileName in fileNameArray)
+                            {
+                                yield return System.IO.Path.Combine(Settings.GACPathx86, strongName.Name, strongName.GacFolderName, fileName);
+                            }
+                            foreach (var fileName in fileNameArray)
+                            {
+                                yield return System.IO.Path.Combine(Settings.GACPathAnyCPU, strongName.Name, strongName.GacFolderName, fileName);
+                            }
+                        }
+                    }
+                    else if (parent.IsNetCoreAssembly())
                     {
                         foreach (var fileName in fileNameArray)
                         {
-                            yield return System.IO.Path.Combine(Settings.GACPathx86, strongName.Name, strongName.GacFolderName, fileName);
-                        }
-                        foreach (var fileName in fileNameArray)
-                        {
-                            yield return System.IO.Path.Combine(Settings.GACPathAnyCPU, strongName.Name, strongName.GacFolderName, fileName);
+                            foreach (var foler in settings.NetCorePathsX86)
+                            {
+                                if (getNetCoreVersion(foler) >= version)
+                                {
+                                    yield return System.IO.Path.Combine(foler, fileName);
+                                }
+                            }
                         }
                     }
+                    else
+                    {
 
+                    }
+                    
                     // application directory
                     foreach (var fileName in fileNameArray)
                     {
@@ -478,45 +609,98 @@ namespace WinCore.Dependency
                     }
 
                     // detect bad dlls
-                    if (string.IsNullOrWhiteSpace(strongName.PublicKeyToken) == false)
+                    if (parent.NetRunTime?.StartsWith(".NetFramework", StringComparison.OrdinalIgnoreCase) != false)
+                    {
+                        if (string.IsNullOrWhiteSpace(strongName.PublicKeyToken) == false)
+                        {
+                            foreach (var fileName in fileNameArray)
+                            {
+                                yield return System.IO.Path.Combine(Settings.GACPathx64, strongName.Name, strongName.GacFolderName, fileName);
+                            }
+                        }
+                    }
+                    else if (parent.IsNetCoreAssembly())
                     {
                         foreach (var fileName in fileNameArray)
                         {
-                            yield return System.IO.Path.Combine(Settings.GACPathx64, strongName.Name, strongName.GacFolderName, fileName);
+                            foreach (var foler in settings.NetCorePathsX64)
+                            {
+                                if (getNetCoreVersion(foler) >= version)
+                                {
+                                    yield return System.IO.Path.Combine(foler, fileName);
+                                }
+                            }
                         }
                     }
+                    else
+                    {
 
+                    }
+                    
                     break;
 
                 case ProcessorArchitecture.MSIL:
-                    // GAC
-                    if (string.IsNullOrWhiteSpace(strongName.PublicKeyToken) == false)
+                    if (parent.NetRunTime?.StartsWith(".NetFramework", StringComparison.OrdinalIgnoreCase) != false)
                     {
-                        foreach (var fileName in fileNameArray)
-                        {
-                            yield return System.IO.Path.Combine(Settings.GACPathAnyCPU, strongName.Name, strongName.GacFolderName, fileName);
-                        }
-
-                        if (settings.SlaveArchitecture == ProcessorArchitecture.X86)
+                        // GAC
+                        if (string.IsNullOrWhiteSpace(strongName.PublicKeyToken) == false)
                         {
                             foreach (var fileName in fileNameArray)
                             {
-                                yield return System.IO.Path.Combine(Settings.GACPathx86, strongName.Name, strongName.GacFolderName, fileName);
+                                yield return System.IO.Path.Combine(Settings.GACPathAnyCPU, strongName.Name, strongName.GacFolderName, fileName);
+                            }
+
+                            if (settings.SlaveArchitecture == ProcessorArchitecture.X86)
+                            {
+                                foreach (var fileName in fileNameArray)
+                                {
+                                    yield return System.IO.Path.Combine(Settings.GACPathx86, strongName.Name, strongName.GacFolderName, fileName);
+                                }
+                            }
+                            else if (settings.SlaveArchitecture == ProcessorArchitecture.Amd64)
+                            {
+                                foreach (var fileName in fileNameArray)
+                                {
+                                    yield return System.IO.Path.Combine(Settings.GACPathx64, strongName.Name, strongName.GacFolderName, fileName);
+                                }
+                            }
+                            else
+                            {
+
                             }
                         }
-                        else if (settings.SlaveArchitecture == ProcessorArchitecture.Amd64)
+                    }
+                    else if (parent.IsNetCoreAssembly())
+                    {
+                        if (settings.SlaveArchitecture == ProcessorArchitecture.Amd64)
                         {
                             foreach (var fileName in fileNameArray)
                             {
-                                yield return System.IO.Path.Combine(Settings.GACPathx64, strongName.Name, strongName.GacFolderName, fileName);
+                                foreach (var foler in settings.NetCorePathsX64)
+                                {
+                                    if (getNetCoreVersion(foler) >= version)
+                                    {
+                                        yield return System.IO.Path.Combine(foler, fileName);
+
+                                    }
+                                }
                             }
                         }
                         else
                         {
-
+                            foreach (var fileName in fileNameArray)
+                            {
+                                foreach (var foler in settings.NetCorePathsX86)
+                                {
+                                    yield return System.IO.Path.Combine(foler, fileName);
+                                }
+                            }
                         }
                     }
-
+                    else
+                    {
+                        System.Diagnostics.Trace.WriteLine($"Runtime: {parent.NetRunTime} @{parent.StrongName.Name}");
+                    }
                     // application directory
                     foreach (var fileName in fileNameArray)
                     {
@@ -570,26 +754,62 @@ namespace WinCore.Dependency
                     }
 
                     // detect bad dlls
-                    if (string.IsNullOrWhiteSpace(strongName.PublicKeyToken) == false)
+                    if (parent.NetRunTime?.StartsWith(".NetFramework", StringComparison.OrdinalIgnoreCase) != false)
                     {
-                        if (settings.SlaveArchitecture == ProcessorArchitecture.X86)
+                        if (string.IsNullOrWhiteSpace(strongName.PublicKeyToken) == false)
                         {
-                            foreach (var fileName in fileNameArray)
+                            if (settings.SlaveArchitecture == ProcessorArchitecture.X86)
                             {
-                                yield return System.IO.Path.Combine(Settings.GACPathx64, strongName.Name, strongName.GacFolderName, fileName);
+                                foreach (var fileName in fileNameArray)
+                                {
+                                    yield return System.IO.Path.Combine(Settings.GACPathx64, strongName.Name, strongName.GacFolderName, fileName);
+                                }
+                            }
+                            else if (settings.SlaveArchitecture == ProcessorArchitecture.Amd64)
+                            {
+                                foreach (var fileName in fileNameArray)
+                                {
+                                    yield return System.IO.Path.Combine(Settings.GACPathx86, strongName.Name, strongName.GacFolderName, fileName);
+                                }
+                            }
+                            else
+                            {
+
                             }
                         }
-                        else if (settings.SlaveArchitecture == ProcessorArchitecture.Amd64)
+                    }
+                    else if (parent.IsNetCoreAssembly())
+                    {
+                        if (settings.SlaveArchitecture == ProcessorArchitecture.Amd64)
                         {
                             foreach (var fileName in fileNameArray)
                             {
-                                yield return System.IO.Path.Combine(Settings.GACPathx86, strongName.Name, strongName.GacFolderName, fileName);
+                                foreach (var foler in settings.NetCorePathsX86)
+                                {
+                                    if (getNetCoreVersion(foler) >= version)
+                                    {
+                                        yield return System.IO.Path.Combine(foler, fileName);
+                                    }
+                                }
                             }
                         }
                         else
                         {
-
+                            foreach (var fileName in fileNameArray)
+                            {
+                                foreach (var foler in settings.NetCorePathsX64)
+                                {
+                                    if (getNetCoreVersion(foler) >= version)
+                                    {
+                                        yield return System.IO.Path.Combine(foler, fileName);
+                                    }
+                                }
+                            }
                         }
+                    }
+                    else
+                    {
+
                     }
 
                     break;
@@ -598,6 +818,17 @@ namespace WinCore.Dependency
                     break;
             }
 
+            yield break;
+
+            Version getNetCoreVersion(string path)
+            {
+                if (Version.TryParse(System.IO.Path.GetFileName(path), out var pathVersion) == false) 
+                {
+                    pathVersion = new Version(0, 0, 0, 1);
+                }
+
+                return pathVersion;
+            }
         }
 
         private static readonly string GACPath = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Microsoft.NET", "assembly");
@@ -620,16 +851,22 @@ namespace WinCore.Dependency
 
         private static class SearchFolder
         {
-            public static string SystemDirectoryX64
-                => Environment.GetFolderPath(Environment.SpecialFolder.System);
-            public static string SystemDirectoryX86
-                => Environment.GetFolderPath(Environment.SpecialFolder.SystemX86);
+            public static string SystemDirectoryX64 { get; }
+                = Environment.GetFolderPath(Environment.SpecialFolder.System);
+            public static string SystemDirectoryX86 { get; }
+                = Environment.GetFolderPath(Environment.SpecialFolder.SystemX86);
 
-            public static string SystemDirectory16Bit
-                => Environment.GetFolderPath(Environment.SpecialFolder.SystemX86); // There is no direct method to get the 16-bit system directory, but it is typically the same as the 32-bit system directory on 64-bit systems.
+            public static string SystemDirectory16Bit { get; }
+                = Environment.GetFolderPath(Environment.SpecialFolder.SystemX86); // There is no direct method to get the 16-bit system directory, but it is typically the same as the 32-bit system directory on 64-bit systems.
 
             public static string WindowsDirectory
                 => Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+
+            public static string ProgramFilesX64 {  get; }   
+                = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+
+            public static string ProgramFilesX86 { get; }
+                = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
 
             public static HashSet<string> KnownDlls { get; }
                 = SearchFolder.GetKnownDlls();

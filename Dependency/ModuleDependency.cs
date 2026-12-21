@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -14,78 +15,10 @@ using System.Windows.Forms;
 namespace WinCore.Dependency
 {
     /// <summary>
-    /// Represents a module's dependencies, including its strong name, referenced assemblies, imported modules, and
-    /// manifest information.
+    /// module summary
     /// </summary>
-    /// <remarks>Provides details about the machine architecture, CLR flags, and whether the module contains
-    /// managed or native code. Also indicates if the module is an executable or targets AnyCPU.</remarks>
-    public class ModuleDependency
+    public class ModuleSummary
     {
-        /// <summary>
-        /// read assembly meta from the PEReader, include its dependencies info.
-        /// </summary>
-        /// <param name="peReader">pe reader</param>
-        /// <returns>assemby meta</returns>
-        /// <exception cref="ArgumentNullException">peReader is null</exception>
-        public static ModuleDependency From(in PEReader peReader)
-        {
-            if(peReader == null)
-            {
-                throw new ArgumentNullException($"{nameof(peReader)} cannot be null");
-            }
-
-            AssemblyStrongName selfStrongName = null;
-            AssemblyStrongName[] references = Array.Empty<AssemblyStrongName>();
-            string[] dllImports = Array.Empty<string>();
-            if (peReader.HasMetadata)
-            {
-                MetadataReader metadataReader = peReader.GetMetadataReader();
-
-                var assemblyDefinition = metadataReader.GetAssemblyDefinition();
-                selfStrongName = new AssemblyStrongName(
-                    metadataReader.GetString(assemblyDefinition.Name),
-                    assemblyDefinition.Version,
-                    metadataReader.GetString(assemblyDefinition.Culture, null),
-                    abstractPublicKeyToken(metadataReader.GetBlobBytes(assemblyDefinition.PublicKey)), //.ToHexString(null, null)?.ToLower(),
-                    peReader.PEHeaders.CoffHeader.Machine == Machine.I386 && peReader.PEHeaders.CorHeader.Flags.HasFlag(CorFlags.Requires32Bit) == false
-                        ? ProcessorArchitecture.MSIL
-                        : peReader.PEHeaders.CoffHeader.Machine == Machine.I386
-                            ? ProcessorArchitecture.X86
-                            : peReader.PEHeaders.CoffHeader.Machine == Machine.Amd64
-                                ? ProcessorArchitecture.Amd64
-                                : ProcessorArchitecture.None);
-
-                references = metadataReader.GetReferencedStrongNames().ToArray();
-                dllImports = metadataReader.GetDllImports().ToArray();                
-            }
-
-            var importNameTable = peReader.GetImportNameTable().ToArray();
-
-            var manifest = peReader.GetManifest();
-
-            return new ModuleDependency(
-                peReader.PEHeaders.CoffHeader.Machine, 
-                peReader.PEHeaders?.CorHeader?.Flags ?? (CorFlags)0, 
-                selfStrongName, 
-                references, 
-                dllImports, 
-                importNameTable, 
-                manifest
-                )
-            {
-                IsExe = peReader.PEHeaders.IsExe,
-            };
-
-            string abstractPublicKeyToken(byte[] publicKey)
-            {
-                var assemblyName = new AssemblyName();
-                assemblyName.SetPublicKey(publicKey);
-
-                byte[] token = assemblyName.GetPublicKeyToken();
-                return token.ToHexString(null, null)?.ToLowerInvariant(); // Or BitConverter.ToString(token).Replace("-", "").ToLower()
-            }
-        }
-
         /// <summary>
         /// construct a module dependency with the content.
         /// </summary>
@@ -96,14 +29,15 @@ namespace WinCore.Dependency
         /// <param name="dllImportModules">DLL import modules (referenced by managed code)</param>
         /// <param name="importNameTable">import name table (referenced by native code)</param>
         /// <param name="manifest">embedded manifest file in the executable file</param>
-        public ModuleDependency(
+        public ModuleSummary(
             in Machine machine, 
             in CorFlags corFlags, 
             in AssemblyStrongName self, 
             in AssemblyStrongName[] references, 
             in string[] dllImportModules, 
             in string[] importNameTable,
-            in string manifest)
+            in string manifest,
+            in string netRuntime)
         {
             this.Machine = machine;
             this.CorFlags = corFlags;
@@ -112,6 +46,7 @@ namespace WinCore.Dependency
             this.DllImportModules = dllImportModules ?? Array.Empty<string>();
             this.ImportNameTable = importNameTable ?? Array.Empty<string>();
             this.Manifest = manifest ?? string.Empty;
+            this.NetRunTime = netRuntime;
         }
 
         /// <summary>
@@ -175,14 +110,191 @@ namespace WinCore.Dependency
         public bool IsExe { get; internal set; }
 
         /// <summary>
+        /// .net / .net framework
+        /// </summary>
+        public string NetRunTime { get; internal set; }
+    }
+
+    /// <summary>
+    /// Represents a module's dependencies, including its strong name, referenced assemblies, imported modules, and
+    /// manifest information.
+    /// </summary>
+    /// <remarks>Provides details about the machine architecture, CLR flags, and whether the module contains
+    /// managed or native code. Also indicates if the module is an executable or targets AnyCPU.</remarks>
+    public class ModuleDependency : ModuleSummary
+    {
+        public ModuleDependency(
+            in Machine machine,
+            in CorFlags corFlags,
+            in AssemblyStrongName self,
+            in AssemblyStrongName[] references,
+            in string[] dllImportModules,
+            in string[] importNameTable,
+            in string manifest,
+            in string netRuntime
+            ) 
+            : base(machine, corFlags, self, references, dllImportModules, importNameTable, manifest, netRuntime)
+        {
+        }
+
+        /// <summary>
+        /// read assembly meta from the PEReader, include its dependencies info.
+        /// </summary>
+        /// <param name="peReader">pe reader</param>
+        /// <returns>assemby meta</returns>
+        /// <exception cref="ArgumentNullException">peReader is null</exception>
+        public static ModuleDependency From(in PEReader peReader)
+        {
+            if (peReader == null)
+            {
+                throw new ArgumentNullException($"{nameof(peReader)} cannot be null");
+            }
+
+            AssemblyStrongName selfStrongName = null;
+            AssemblyStrongName[] references = Array.Empty<AssemblyStrongName>();
+            string[] dllImports = Array.Empty<string>();
+            string netRunTime = null;
+            if (peReader.HasMetadata)
+            {
+                MetadataReader metadataReader = peReader.GetMetadataReader();
+
+                var assemblyDefinition = metadataReader.GetAssemblyDefinition();
+                selfStrongName = new AssemblyStrongName(
+                    metadataReader.GetString(assemblyDefinition.Name),
+                    assemblyDefinition.Version,
+                    metadataReader.GetString(assemblyDefinition.Culture, null),
+                    abstractPublicKeyToken(metadataReader.GetBlobBytes(assemblyDefinition.PublicKey)), //.ToHexString(null, null)?.ToLower(),
+                    peReader.PEHeaders.CoffHeader.Machine == Machine.I386 && peReader.PEHeaders.CorHeader.Flags.HasFlag(CorFlags.Requires32Bit) == false
+                        ? ProcessorArchitecture.MSIL
+                        : peReader.PEHeaders.CoffHeader.Machine == Machine.I386
+                            ? ProcessorArchitecture.X86
+                            : peReader.PEHeaders.CoffHeader.Machine == Machine.Amd64
+                                ? ProcessorArchitecture.Amd64
+                                : ProcessorArchitecture.None);
+
+                references = metadataReader.GetReferencedStrongNames().ToArray();
+                dllImports = metadataReader.GetDllImports().ToArray();
+
+                // Check TargetFrameworkAttribute (Exact target version)
+                foreach (var handle in metadataReader.GetAssemblyDefinition().GetCustomAttributes())
+                {
+                    var attribute = metadataReader.GetCustomAttribute(handle);
+                    if (attribute.Constructor.Kind == HandleKind.MemberReference)
+                    {
+                        var memberRef = metadataReader.GetMemberReference((MemberReferenceHandle)attribute.Constructor);
+                        var typeRef = metadataReader.GetTypeReference((TypeReferenceHandle)memberRef.Parent);
+                        var attributeName = metadataReader.GetString(typeRef.Name);
+                        if (attributeName == "TargetFrameworkAttribute")
+                        {
+                            var blob = metadataReader.GetBlobReader(attribute.Value);
+                            blob.ReadUInt16(); // Prolog (0x0001)
+                            netRunTime = blob.ReadSerializedString();
+                            break;
+                        }
+                        //else if (attributeName == "AssemblyMetadataAttribute")
+                        //{
+                        //    var blob = metadataReader.GetBlobReader(attribute.Value);
+
+                        //    if (blob.ReadUInt16() == 0x0001) // Prolog (0x0001)
+                        //    { 
+                        //        var content = blob.ReadSerializedString();
+
+                        //        if (content.StartsWith(".NETFramework", StringComparison.OrdinalIgnoreCase) || content.StartsWith(".NETCoreApp", StringComparison.OrdinalIgnoreCase))
+                        //        {
+                        //            netRunTime = content;
+                        //        }                           
+                        //    }
+                        //}
+                    }
+                }
+
+                if (netRunTime == null)
+                {
+                    foreach (var reference in references)
+                    {
+                        if (string.Equals(reference.Name, "mscorlib", StringComparison.OrdinalIgnoreCase))
+                        {
+                            netRunTime = ".NETFramework";
+                            break;
+                        }
+                        else if (string.Equals(reference.Name, "System.Runtime", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(reference.Name, "System.Private.CoreLib", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(reference.Name, "netstandard", StringComparison.OrdinalIgnoreCase))
+                        {
+                            netRunTime = ".NETCoreApp";
+                            break;
+                        }// else continue
+                    }
+                }
+            }
+
+            var importNameTable = peReader.GetImportNameTable().ToArray();
+
+            var manifest = peReader.GetManifest();
+
+            return new ModuleDependency(
+                peReader.PEHeaders.CoffHeader.Machine,
+                peReader.PEHeaders?.CorHeader?.Flags ?? (CorFlags)0,
+                selfStrongName,
+                references,
+                dllImports,
+                importNameTable,
+                manifest,
+                netRunTime
+                )
+            {
+                IsExe = peReader.PEHeaders.IsExe,
+            };
+
+            string abstractPublicKeyToken(byte[] publicKey)
+            {
+                var assemblyName = new AssemblyName();
+                assemblyName.SetPublicKey(publicKey);
+
+                byte[] token = assemblyName.GetPublicKeyToken();
+                return token.ToHexString(null, null)?.ToLowerInvariant(); // Or BitConverter.ToString(token).Replace("-", "").ToLower()
+            }
+        }
+
+        /// <summary>
         /// module path(file path)
         /// </summary>
         public string Path { get; internal set; }
 
         /// <summary>
+        /// modules reference this module
+        /// </summary>
+        public ConcurrentBag<ModuleDependency> Owners { get; } 
+            = new ConcurrentBag<ModuleDependency>();
+
+        /// <summary>
+        /// node expanded
+        /// </summary>
+        public bool IsExpand 
+        { 
+            get => this.fieldIsExpand; 
+            set
+            {
+                if(this.fieldIsExpand != value)
+                {
+                    this.fieldIsExpand = value;
+                    if(value == true)
+                    {
+                        foreach(var owner in this.Owners)
+                        {
+                            owner.IsExpand = true;
+                        }
+                    }
+                }
+            } 
+        }
+
+        /// <summary>
         /// referenced modules (dependencies)
         /// </summary>
         public ModuleDependency[] Children { get; internal set; }
+
+        private bool fieldIsExpand = false;
     }
 
     /// <summary>
@@ -190,7 +302,8 @@ namespace WinCore.Dependency
     /// </summary>
     public class ApiSetDependency : ModuleDependency
     {
-        public ApiSetDependency(string name) : base(Machine.Unknown, CorFlags.ILOnly, new AssemblyStrongName(name, new Version(0, 0, 0, 0), "neutral", "null", ProcessorArchitecture.None), Array.Empty<AssemblyStrongName>(), Array.Empty<string>(), Array.Empty<string>(), string.Empty)
+        public ApiSetDependency(string name) 
+            : base(Machine.Unknown, CorFlags.ILOnly, new AssemblyStrongName(name, new Version(0, 0, 0, 0), null, null, ProcessorArchitecture.None), Array.Empty<AssemblyStrongName>(), Array.Empty<string>(), Array.Empty<string>(), string.Empty, null)
         {
             this.Name = name;
         }
@@ -205,7 +318,7 @@ namespace WinCore.Dependency
         }
 
         public NullDependency(string name, AssemblyStrongName strongName) 
-            : base(Machine.Unknown, CorFlags.ILOnly, strongName, Array.Empty<AssemblyStrongName>(), Array.Empty<string>(), Array.Empty<string>(), string.Empty)
+            : base(Machine.Unknown, CorFlags.ILOnly, strongName, Array.Empty<AssemblyStrongName>(), Array.Empty<string>(), Array.Empty<string>(), string.Empty, null)
         {
             this.Name = name;
         }
@@ -510,6 +623,11 @@ namespace WinCore.Dependency
                 text = nullDefault;
             }
             return text;
+        }
+
+        internal static bool IsNetCoreAssembly(this ModuleDependency module)
+        {
+            return (module.NetRunTime != null) && (module.NetRunTime.StartsWith(".NETStandard") || module.NetRunTime.StartsWith(".NETCoreApp"));
         }
     }
 }

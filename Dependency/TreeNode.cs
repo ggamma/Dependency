@@ -23,13 +23,6 @@ namespace WinCore.Dependency
             this.Data = data;
         }
 
-        public void Add(TreeNode<T> child, AutoResetEvent handle)
-        {
-            handle.WaitOne();
-            this.Nodes.Add(child);
-            _ = handle.Set();
-        }
-
         /// <summary>
         /// external data
         /// </summary>

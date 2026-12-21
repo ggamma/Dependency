@@ -11,7 +11,6 @@ using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using System.Security.Cryptography;
 using System.Text;
-using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using System.Xml.Linq;
@@ -120,6 +119,7 @@ namespace WinCore.Dependency
             this.treeViewModule.BeginUpdate();
             try
             {
+                this.treeViewModule.SelectedNode = null;
                 this.treeViewModule.Nodes.Clear();
             }
             finally
@@ -132,9 +132,9 @@ namespace WinCore.Dependency
         {
             var cursor = this.Cursor;
             this.Cursor = Cursors.WaitCursor;
-            this.tableLayoutPanel1.Enabled = false;
+            this.tableLayoutPanel.Enabled = false;
             this.fileToolStripMenuItem.Enabled = false;
-
+            this.treeViewModule.BeforeExpand -= this.treeViewModule_BeforeExpand;
 
             Task.Run(() =>
             {
@@ -150,7 +150,18 @@ namespace WinCore.Dependency
                 Application.DoEvents();
 
                 var settings = this.settings.FromFormSettings(applicationDirectory);
-                var mainModule = dependencyFinder.Load(filePath, settings);
+                var mainModule = dependencyFinder.Load(filePath, settings, out var moduleArray);
+
+                Parallel.ForEach(moduleArray, module =>
+                {
+                    if (module.IsExpand == false)
+                    {
+                        if (module.Children?.Length > 0)
+                        {
+                            module.IsExpand = module.Children.Any(x => x is NullDependency);
+                        }
+                    }
+                });
 
                 this.Invoke(new Action(() =>
                 {
@@ -159,31 +170,33 @@ namespace WinCore.Dependency
                 }));
                 Application.DoEvents();
 
-                TreeNode<ModuleDependency> rootNode;
-                using (var autoEvent = new AutoResetEvent(true))
-                {
-                    var psudoNode = new TreeNode<ModuleDependency>(new ApiSetDependency(string.Empty));
-                    makeTree(psudoNode, autoEvent, mainModule);
-                    rootNode = psudoNode.Nodes.Cast<TreeNode<ModuleDependency>>().First();
-                    psudoNode.Nodes.Clear(); 
-                }
-                rootNode.Expand();  // exapand top level
+                TreeNode<ModuleDependency> rootNode = makeTree(mainModule);
 
                 this.Invoke(new Action(() =>
                 {
-                    this.toolStripStatusLabel.Text = $"Displaying tree...";
+                    this.toolStripStatusLabel.Text = $"Displaying tree, it would take few minutes...";
                     this.toolStripProgressBar.Value = 75;
                 }));
                 Application.DoEvents();
 
                 this.Invoke(new Action(() =>
                 {
-                    this.treeViewModule.Nodes.Add(rootNode);
+                    this.treeViewModule.BeginUpdate();
+                    try
+                    {
+                        this.treeViewModule.Nodes.Add(rootNode);
+                        this.treeViewModule.BeforeExpand += this.treeViewModule_BeforeExpand;
+                        rootNode.Expand();  // exapand top level
+                    }
+                    finally
+                    {
+                        this.treeViewModule.EndUpdate();
+                    }
 
-                    this.toolStripStatusLabel.Text = $"Ready";
+                    this.toolStripStatusLabel.Text = $"Ready: {moduleArray.Length} modules last loaded.";
 
                     this.fileToolStripMenuItem.Enabled = true;
-                    this.tableLayoutPanel1.Enabled = true;
+                    this.tableLayoutPanel.Enabled = true;
                     this.Cursor = cursor;
 
                     this.toolStripProgressBar.Value = 0;
@@ -193,125 +206,18 @@ namespace WinCore.Dependency
 
             return;
 
-            TreeNode<ModuleDependency> makeTree(TreeNode<ModuleDependency> parentNode, AutoResetEvent parentLock, ModuleDependency module)
+            TreeNode<ModuleDependency> makeTree(ModuleDependency module)
             {
                 //System.Diagnostics.Trace.WriteLine($"Create node: {module.Path}");
 
-                string text;
-                if (module is ApiSetDependency apiModule)
-                {
-                    text = apiModule.Name;
-                }
-                else if (module is NullDependency nullDependency)
-                {
-                    text = $"<Want> {nullDependency.StrongName?.ToString() ?? nullDependency.Name}";
-                }
-                else if (module.Path != null)
-                {
-                    text = System.IO.Path.GetFileName(module.Path);
-                }
-                else
-                {
-                    text = string.Empty;
-                }
-
-                ModuleTypeIndex index = ModuleTypeIndex.Undefined;
-                if (module is NullDependency)
-                {
-                    index = ModuleTypeIndex.Unknow;
-                }
-                else if (module is ApiSetDependency)
-                {
-                    index = ModuleTypeIndex.Constract;
-                }
-                else
-                {
-                    if (module.HasManaged)
-                    {
-                        if (module.HasNative)
-                        {
-                            if (module.Machine == Machine.Amd64)
-                            {
-                                index = ModuleTypeIndex.MixedX64;
-                            }
-                            else
-                            {
-                                index = ModuleTypeIndex.MixedX86;
-                            }
-                        }
-                        else
-                        {
-                            if (module.IsAnyCPU)
-                            {
-                                index = ModuleTypeIndex.ManagedAnyCPU;
-                            }
-                            else if (module.Machine == Machine.Amd64)
-                            {
-                                index = ModuleTypeIndex.ManagedX64;
-                            }
-                            else
-                            {
-                                index = ModuleTypeIndex.ManagedX86;
-                            }
-                        }
-                    }
-                    else
-                    {
-                        if (Settings.KnownDlls.Contains(System.IO.Path.GetFileName(module.Path), StringComparer.OrdinalIgnoreCase))
-                        {
-                            index = ModuleTypeIndex.NativeAnyCPU;
-                        }
-                        else if (module.Machine == Machine.Amd64)
-                        {
-                            index = ModuleTypeIndex.NativeAnyX64;
-                        }
-                        else
-                        {
-                            index = ModuleTypeIndex.NativeAnyX86;
-                        }
-                    }
-                }
-
-                if ((module as NullDependency)?.BadModule is ModuleDependency underlyModule)
-                {
-                    text = $"<Want> {module.StrongName}";
-
-                    if (underlyModule.IsAnyCPU)
-                    {
-                        index = ModuleTypeIndex.BadAnyCPU;
-                    }
-                    else if (underlyModule.Machine == Machine.Amd64)
-                    {
-                        index = ModuleTypeIndex.BadX64;
-                    }
-                    else
-                    {
-                        index = ModuleTypeIndex.BadX86;
-                    }
-
-                    module = underlyModule;
-                }
-
-                var node = new TreeNode<ModuleDependency>(module)
-                {
-                    Text = text,
-                    ToolTipText = module.Path ?? "not found",
-                    ImageIndex = (int)index,
-                    SelectedImageIndex = (int)index,
-                };
-                parentNode.Add(node, parentLock);
-
-                if(new[] { ModuleTypeIndex.Unknow, ModuleTypeIndex.BadAnyCPU, ModuleTypeIndex.BadX64, ModuleTypeIndex.BadX86, }.Contains(index))
-                {
-                    node.ForeColor = Color.Red;
-                }
+                var node = EntryForm.MakeNode(module);
 
                 if (module.Children?.Length > 0)
                 {
-                    var virtualModules = new ConcurrentBag<ApiSetDependency>();
-
-                    using(var autoEvent = new AutoResetEvent(true))
+                    if (module.IsExpand)
                     {
+                        var virtualModules = new ConcurrentBag<ApiSetDependency>();
+                        var childNodes = new ConcurrentBag<TreeNode<ModuleDependency>>();
                         Parallel.ForEach(module.Children, child => {
                             do
                             {
@@ -329,48 +235,84 @@ namespace WinCore.Dependency
                                     break;
                                 }
 
-                                makeTree(node, autoEvent, child);
+                                childNodes.Add(makeTree(child));
                             } while (false);
                         });
-                    }
 
-                    foreach (var childNode in node.Nodes.Cast<TreeNode<ModuleDependency>>())
-                    {
-                        if (childNode.Data is NullDependency)
-                        {
-                            node.Expand();
-                            break;
-                        }
-                        else if (childNode.IsExpanded)
-                        {
-                            node.Expand();
-                            break;
-                        }
-                        else
-                        {
-                            ;
-                        }
-                    }
+                        node.Nodes.AddRange(childNodes.ToArray());
 
-                    if (virtualModules.Count > 3)
-                    {
-                        node.Nodes.Add(new TreeNode<ModuleDependency[]>(virtualModules.ToArray())
+                        foreach (var childNode in node.Nodes.Cast<TreeNode<ModuleDependency>>())
                         {
-                            Text = "API features...",
-                            ImageIndex = (int)ModuleTypeIndex.Constract,
-                            SelectedImageIndex = (int)ModuleTypeIndex.Constract,
-                        });
-                    }
-                    else
-                    {
-                        foreach(var child in virtualModules)
-                        {
-                            node.Nodes.Add(new TreeNode<ModuleDependency>(child)
+                            if (childNode.Data is NullDependency)
                             {
-                                Text = child.Name,
+                                node.Expand();
+                                break;
+                            }
+                            else if (childNode.IsExpanded)
+                            {
+                                node.Expand();
+                                break;
+                            }
+                            else
+                            {
+                                ;
+                            }
+                        }
+
+                        if (virtualModules.Count > 3)
+                        {
+                            node.Nodes.Add(new TreeNode<ModuleDependency[]>(virtualModules.ToArray())
+                            {
+                                Text = "API features...",
                                 ImageIndex = (int)ModuleTypeIndex.Constract,
                                 SelectedImageIndex = (int)ModuleTypeIndex.Constract,
                             });
+                        }
+                        else
+                        {
+                            foreach(var child in virtualModules)
+                            {
+                                node.Nodes.Add(new TreeNode<ModuleDependency>(child)
+                                {
+                                    Text = child.Name,
+                                    ImageIndex = (int)ModuleTypeIndex.Constract,
+                                    SelectedImageIndex = (int)ModuleTypeIndex.Constract,
+                                });
+                            }
+                        }
+                    }
+                    else
+                    {
+                        var realNode = (
+                            from child 
+                            in module.Children 
+                            where (child is ApiSetDependency) == false 
+                            select child
+                            ).FirstOrDefault();
+
+                        if (realNode != null)
+                        {
+                            node.Nodes.Add(EntryForm.MakeNode(realNode));
+                            System.Diagnostics.Debug.Assert((realNode is ApiSetDependency) == false, "ApiSet node be selected.");
+                        }
+                        else
+                        {
+                            if (module.Children.Length > 3)
+                            {
+                                node.Nodes.Add(new TreeNode<ModuleDependency[]>(module.Children)
+                                {
+                                    Text = "API features...",
+                                    ImageIndex = (int)ModuleTypeIndex.Constract,
+                                    SelectedImageIndex = (int)ModuleTypeIndex.Constract,
+                                });
+                            }
+                            else
+                            {
+                                foreach (var virtualModule in module.Children)
+                                {
+                                    node.Nodes.Add(EntryForm.MakeNode(virtualModule));
+                                }
+                            }
                         }
                     }
                 }
@@ -378,6 +320,120 @@ namespace WinCore.Dependency
                 return node;
             }
         }
+
+        private static TreeNode<ModuleDependency> MakeNode(ModuleDependency module)
+        {
+            string text;
+            if (module is ApiSetDependency apiModule)
+            {
+                text = apiModule.Name;
+            }
+            else if (module is NullDependency nullDependency)
+            {
+                text = $"<Want> {nullDependency.StrongName?.ToString() ?? nullDependency.Name}";
+            }
+            else if (module.Path != null)
+            {
+                text = System.IO.Path.GetFileName(module.Path);
+            }
+            else
+            {
+                text = string.Empty;
+            }
+
+            ModuleTypeIndex index = ModuleTypeIndex.Undefined;
+            if (module is NullDependency)
+            {
+                index = ModuleTypeIndex.Unknow;
+            }
+            else if (module is ApiSetDependency)
+            {
+                index = ModuleTypeIndex.Constract;
+            }
+            else
+            {
+                if (module.HasManaged)
+                {
+                    if (module.HasNative)
+                    {
+                        if (module.Machine == Machine.Amd64)
+                        {
+                            index = ModuleTypeIndex.MixedX64;
+                        }
+                        else
+                        {
+                            index = ModuleTypeIndex.MixedX86;
+                        }
+                    }
+                    else
+                    {
+                        if (module.IsAnyCPU)
+                        {
+                            index = ModuleTypeIndex.ManagedAnyCPU;
+                        }
+                        else if (module.Machine == Machine.Amd64)
+                        {
+                            index = ModuleTypeIndex.ManagedX64;
+                        }
+                        else
+                        {
+                            index = ModuleTypeIndex.ManagedX86;
+                        }
+                    }
+                }
+                else
+                {
+                    if (Settings.KnownDlls.Contains(System.IO.Path.GetFileName(module.Path), StringComparer.OrdinalIgnoreCase))
+                    {
+                        index = ModuleTypeIndex.NativeAnyCPU;
+                    }
+                    else if (module.Machine == Machine.Amd64)
+                    {
+                        index = ModuleTypeIndex.NativeAnyX64;
+                    }
+                    else
+                    {
+                        index = ModuleTypeIndex.NativeAnyX86;
+                    }
+                }
+            }
+
+            if ((module as NullDependency)?.BadModule is ModuleDependency underlyModule)
+            {
+                text = $"<Want> {module.StrongName}";
+
+                if (underlyModule.IsAnyCPU)
+                {
+                    index = ModuleTypeIndex.BadAnyCPU;
+                }
+                else if (underlyModule.Machine == Machine.Amd64)
+                {
+                    index = ModuleTypeIndex.BadX64;
+                }
+                else
+                {
+                    index = ModuleTypeIndex.BadX86;
+                }
+
+                module = underlyModule;
+            }
+
+            var node = new TreeNode<ModuleDependency>(module)
+            {
+                Text = text,
+                ToolTipText = module.Path ?? "not found",
+                ImageIndex = (int)index,
+                SelectedImageIndex = (int)index,
+            };
+
+            if (new[] { ModuleTypeIndex.Unknow, ModuleTypeIndex.BadAnyCPU, ModuleTypeIndex.BadX64, ModuleTypeIndex.BadX86, }.Contains(index))
+            {
+                node.ForeColor = Color.Red;
+            }
+
+            return node;
+        }
+
 
         private void openToolStripMenuItem_Click(object sender, EventArgs e)
         {
@@ -404,7 +460,22 @@ namespace WinCore.Dependency
             _ = sender;
             _ = e;
 
-            this.treeViewModule.Nodes.Clear();
+            var cursor = this.Cursor;
+            this.Cursor = Cursors.WaitCursor;
+            this.treeViewModule.BeginUpdate();
+            try
+            {
+                this.treeViewModule.SelectedNode = null;
+                this.treeViewModule.Nodes.Clear();
+            }
+            finally
+            {
+                this.treeViewModule.EndUpdate();
+                this.Cursor = cursor;
+            }
+
+            this.toolStripStatusLabel.Text = "Ready.";
+
             this.textBoxDetail.Clear();
         }
 
@@ -447,6 +518,107 @@ namespace WinCore.Dependency
             else
             {
 
+            }
+        }
+
+        private void treeViewModule_BeforeExpand(object sender, TreeViewCancelEventArgs e)
+        {
+            var treeView = sender as TreeView;
+            if (e.Node is TreeNode<ModuleDependency> node)
+            {
+                if(node.Data.Children.Length > node.Nodes.Count && node.Nodes.Count == 1 && (node.Nodes[0] is TreeNode<ModuleDependency[]>) == false)
+                {
+                    treeView.BeginUpdate();
+                    try
+                    {
+                        var realModules = new List<ModuleDependency>();
+                        var virtualModules = new List<ApiSetDependency>();
+
+                        foreach (var child in node.Data.Children)
+                        {
+                            if(child is ApiSetDependency virtualModule)
+                            {
+                                virtualModules.Add(virtualModule);
+                            }
+                            else
+                            {
+                                realModules.Add(child);
+                            }
+                        }
+
+                        if(node.Nodes[0] is TreeNode<ModuleDependency> addedModule)
+                        {
+                            realModules.Remove(addedModule.Data);
+                        }
+
+                        foreach(var childModule in realModules)
+                        {
+                            e.Node.Nodes.Add(EntryForm.MakeNode(childModule));
+                        }
+
+                        foreach(var childNode in node.Nodes)
+                        {
+                            if(childNode is TreeNode<ModuleDependency> moduleNode)
+                            {
+                                var module = moduleNode.Data;
+                                if (module.Children?.Length > 0)
+                                {
+                                    var realNode = (
+                                        from child
+                                        in module.Children
+                                        where (child is ApiSetDependency) == false
+                                        select child
+                                        ).FirstOrDefault();
+
+                                    if (realNode != null)
+                                    {
+                                        moduleNode.Nodes.Add(EntryForm.MakeNode(realNode));
+                                    }
+                                    else
+                                    {
+                                        if (module.Children.Length > 3)
+                                        {
+                                            moduleNode.Nodes.Add(new TreeNode<ModuleDependency[]>(module.Children)
+                                            {
+                                                Text = "API features...",
+                                                ImageIndex = (int)ModuleTypeIndex.Constract,
+                                                SelectedImageIndex = (int)ModuleTypeIndex.Constract,
+                                            });
+                                        }
+                                        else
+                                        {
+                                            foreach (var virtualModule in module.Children)
+                                            {
+                                                moduleNode.Nodes.Add(EntryForm.MakeNode(virtualModule));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (virtualModules.Count > 3)
+                        {
+                            e.Node.Nodes.Add(new TreeNode<ModuleDependency[]>(virtualModules.ToArray())
+                            {
+                                Text = "API features...",
+                                ImageIndex = (int)ModuleTypeIndex.Constract,
+                                SelectedImageIndex = (int)ModuleTypeIndex.Constract,
+                            });
+                        }
+                        else
+                        {
+                            foreach(var virtualModule in virtualModules)
+                            {
+                                e.Node.Nodes.Add(EntryForm.MakeNode(virtualModule));
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        treeView.EndUpdate();
+                    }
+                }
             }
         }
 

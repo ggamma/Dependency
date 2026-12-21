@@ -602,6 +602,9 @@ namespace WinCore.Dependency
             "api-ms-win-devices-query-l1-1-0.dll",
             "api-ms-win-rtcore-ntuser-window-l1-1-0.dll",
             "api-ms-win-core-string-l2-1-1.dll",
+            "api-ms-win-eventing-classicprovider-l1-1-0.dll",
+            "api-ms-win-crt-math-l1-1-0.dll",
+            "api-ms-win-core-shlwapi-legacy-l1-1-0.dll",
         };
     }
 
